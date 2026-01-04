@@ -80,6 +80,8 @@ template<typename CharT, typename Traits>
 class basic_pipe_istream;
 template<typename CharT, typename Traits>
 class basic_pipe_ostream;
+template<typename CharT, typename Traits>
+class basic_pipe_iostream;
 template<typename CharT = char, typename Traits = std::char_traits<CharT>>
 std::pair<basic_pipe_istream<CharT, Traits>, basic_pipe_ostream<CharT, Traits>> make_anonymous_pipe();
 
@@ -96,8 +98,11 @@ public:
     using pos_type = typename Traits::pos_type;
     using off_type = typename Traits::off_type;
 
+private:
+    std::size_t m_buf_size{1024};  // 默认1024，可配置
+
 public:
-    static constexpr std::size_t buf_size{1024};
+    static constexpr std::size_t buf_size{1024};  // 保持向后兼容
 
 public:
     basic_pipe_streambuf() = default;
@@ -133,38 +138,160 @@ public:
         return *this;
     }
 
-    bool open(const std::string& name, std::ios_base::openmode mode)
+    bool open(const std::string& name, std::ios_base::openmode mode, std::size_t buffer_size = 1024)
     {
-        assert(!((mode & std::ios_base::in) && (mode & std::ios_base::out)) && "nes::basic_pipe_streambuf::open called with mode = std::ios_base::in | std::ios_base::out.");
+        // 移除断言，支持双向管道
+        // assert(!((mode & std::ios_base::in) && (mode & std::ios_base::out)) && "nes::basic_pipe_streambuf::open called with mode = std::ios_base::in | std::ios_base::out.");
 
         close();
+        m_buf_size = buffer_size;  // 设置缓冲区大小
 
         const auto native_name{to_wide(pipe_root + name)};
-        DWORD native_mode{mode & std::ios_base::in ? GENERIC_READ : GENERIC_WRITE};
 
-        HANDLE handle = CreateFileW(std::data(native_name), native_mode, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        // 根据模式确定访问类型
+        DWORD native_access_mode;
+        DWORD native_pipe_mode;
+
+        if ((mode & std::ios_base::in) && (mode & std::ios_base::out)) {
+            // 双向模式
+            native_access_mode = GENERIC_READ | GENERIC_WRITE;
+            native_pipe_mode = PIPE_ACCESS_DUPLEX;
+        } else if (mode & std::ios_base::in) {
+            // 只读模式
+            native_access_mode = GENERIC_READ;
+            native_pipe_mode = PIPE_ACCESS_INBOUND;
+        } else {
+            // 只写模式
+            native_access_mode = GENERIC_WRITE;
+            native_pipe_mode = PIPE_ACCESS_OUTBOUND;
+        }
+
+        // 先尝试打开已存在的管道
+        HANDLE handle = CreateFileW(std::data(native_name), native_access_mode, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if(handle == INVALID_HANDLE_VALUE)
         {
             if(GetLastError() == ERROR_FILE_NOT_FOUND)
             {
-                native_mode = mode & std::ios_base::in ? PIPE_ACCESS_INBOUND : PIPE_ACCESS_OUTBOUND;
-
-                handle = CreateNamedPipeW(std::data(native_name), native_mode, PIPE_READMODE_BYTE | PIPE_WAIT, 1, buf_size, buf_size, 0, nullptr);
+                // 管道不存在，创建新管道
+                handle = CreateNamedPipeW(std::data(native_name), native_pipe_mode, PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, static_cast<DWORD>(m_buf_size), static_cast<DWORD>(m_buf_size), 0, nullptr);
                 if(handle == INVALID_HANDLE_VALUE)
                 {
                     return false;
                 }
 
+                // 等待客户端连接
                 if(!ConnectNamedPipe(handle, nullptr))
                 {
-                    CloseHandle(handle);
-                    return false;
+                    if(GetLastError() != ERROR_PIPE_CONNECTED)
+                    {
+                        CloseHandle(handle);
+                        return false;
+                    }
                 }
             }
         }
 
-        m_buffer.resize(buf_size);
-        parent_type::setp(std::data(m_buffer), std::data(m_buffer) + buf_size);
+        // 设置缓冲区和句柄
+        m_buffer.resize(m_buf_size);
+        parent_type::setp(std::data(m_buffer), std::data(m_buffer) + m_buf_size);
+        m_handle = handle;
+        m_mode = mode;
+
+        return true;
+    }
+
+    /**
+     * 以独占模式打开命名管道（强制重新创建）
+     * 使用 FILE_FLAG_FIRST_PIPE_INSTANCE 确保只有一个服务器实例
+     * 如果管道已存在，会尝试触发旧服务器关闭后重新创建
+     */
+    bool open_exclusive(const std::string& name, std::ios_base::openmode mode, std::size_t buffer_size = 1024)
+    {
+        close();
+        m_buf_size = buffer_size;
+
+        const auto native_name{to_wide(pipe_root + name)};
+
+        // 确定管道模式
+        DWORD native_pipe_mode;
+        if ((mode & std::ios_base::in) && (mode & std::ios_base::out)) {
+            native_pipe_mode = PIPE_ACCESS_DUPLEX;
+        } else if (mode & std::ios_base::in) {
+            native_pipe_mode = PIPE_ACCESS_INBOUND;
+        } else {
+            native_pipe_mode = PIPE_ACCESS_OUTBOUND;
+        }
+
+        // 尝试以 FILE_FLAG_FIRST_PIPE_INSTANCE 创建（确保唯一实例）
+        HANDLE handle = CreateNamedPipeW(
+            std::data(native_name),
+            native_pipe_mode | FILE_FLAG_FIRST_PIPE_INSTANCE,  // 强制第一个实例
+            PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,  // 只允许一个实例
+            static_cast<DWORD>(m_buf_size),
+            static_cast<DWORD>(m_buf_size),
+            0,
+            nullptr
+        );
+
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            DWORD error = GetLastError();
+
+            if (error == ERROR_ACCESS_DENIED)
+            {
+                // 管道已存在，尝试连接并断开以触发服务器重启
+                HANDLE client_handle = CreateFileW(
+                    std::data(native_name),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    nullptr,
+                    OPEN_EXISTING,
+                    0,
+                    nullptr
+                );
+
+                if (client_handle != INVALID_HANDLE_VALUE)
+                {
+                    CloseHandle(client_handle);
+                    Sleep(100);  // 等待旧服务器检测到断开
+                }
+
+                // 重试创建
+                handle = CreateNamedPipeW(
+                    std::data(native_name),
+                    native_pipe_mode | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    static_cast<DWORD>(m_buf_size),
+                    static_cast<DWORD>(m_buf_size),
+                    0,
+                    nullptr
+                );
+
+                if (handle == INVALID_HANDLE_VALUE)
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        // 等待客户端连接
+        if (!ConnectNamedPipe(handle, nullptr))
+        {
+            if (GetLastError() != ERROR_PIPE_CONNECTED)
+            {
+                CloseHandle(handle);
+                return false;
+            }
+        }
+
+        m_buffer.resize(m_buf_size);
+        parent_type::setp(std::data(m_buffer), std::data(m_buffer) + m_buf_size);
         m_handle = handle;
         m_mode = mode;
 
@@ -360,11 +487,13 @@ public:
 public:
     basic_pipe_istream() = default;
 
-    explicit basic_pipe_istream(const std::string& name, std::ios_base::openmode mode = std::ios_base::in)
+    explicit basic_pipe_istream(const std::string& name,
+                                std::ios_base::openmode mode = std::ios_base::in,
+                                std::size_t buffer_size = 1024)
     : parent_type{nullptr}
     {
         parent_type::rdbuf(m_buffer.get());
-        open(name, mode);
+        open(name, mode, buffer_size);
     }
 
     virtual ~basic_pipe_istream() = default;
@@ -389,9 +518,11 @@ public:
         return *this;
     }
 
-    void open(const std::string& name, std::ios_base::openmode mode = std::ios_base::in)
+    void open(const std::string& name,
+              std::ios_base::openmode mode = std::ios_base::in,
+              std::size_t buffer_size = 1024)
     {
-        m_buffer->open(name, mode);
+        m_buffer->open(name, mode, buffer_size);
         parent_type::clear(m_buffer->is_open() ? std::ios_base::goodbit : std::ios_base::failbit);
     }
 
@@ -441,11 +572,13 @@ public:
 public:
     basic_pipe_ostream() = default;
 
-    explicit basic_pipe_ostream(const std::string& name, std::ios_base::openmode mode = std::ios_base::out)
+    explicit basic_pipe_ostream(const std::string& name,
+                                std::ios_base::openmode mode = std::ios_base::out,
+                                std::size_t buffer_size = 1024)
     : parent_type{nullptr}
     {
         parent_type::rdbuf(m_buffer.get());
-        open(name, mode);
+        open(name, mode, buffer_size);
     }
 
     virtual ~basic_pipe_ostream() = default;
@@ -470,9 +603,11 @@ public:
         return *this;
     }
 
-    void open(const std::string& name, std::ios_base::openmode mode = std::ios_base::out)
+    void open(const std::string& name,
+              std::ios_base::openmode mode = std::ios_base::out,
+              std::size_t buffer_size = 1024)
     {
-        m_buffer->open(name, mode);
+        m_buffer->open(name, mode, buffer_size);
         parent_type::clear(m_buffer->is_open() ? std::ios_base::goodbit : std::ios_base::failbit);
     }
 
@@ -524,9 +659,96 @@ std::pair<basic_pipe_istream<CharT, Traits>, basic_pipe_ostream<CharT, Traits>> 
     // clang-format on
 }
 
+template<typename CharT, typename Traits = std::char_traits<CharT>>
+class basic_pipe_iostream : public std::basic_iostream<CharT, Traits>
+{
+private:
+  using parent_type = std::basic_iostream<CharT, Traits>;
+
+public:
+  using char_type = CharT;
+  using traits_type = Traits;
+  using int_type = typename Traits::int_type;
+  using pos_type = typename Traits::pos_type;
+  using off_type = typename Traits::off_type;
+
+public:
+  basic_pipe_iostream()
+  : parent_type{nullptr}
+  {
+    parent_type::rdbuf(m_buffer.get());
+  }
+
+  explicit basic_pipe_iostream(const std::string& name,
+                               std::ios_base::openmode mode = std::ios_base::in | std::ios_base::out,
+                               std::size_t buffer_size = 1024)
+  : parent_type{nullptr}
+  {
+    parent_type::rdbuf(m_buffer.get());
+    open(name, mode, buffer_size);
+  }
+
+  virtual ~basic_pipe_iostream() = default;
+
+  basic_pipe_iostream(const basic_pipe_iostream&) = delete;
+  basic_pipe_iostream& operator=(const basic_pipe_iostream&) = delete;
+
+  basic_pipe_iostream(basic_pipe_iostream&& other) noexcept
+  : parent_type{std::move(other)}
+  {
+    std::swap(m_buffer, other.m_buffer);
+    parent_type::rdbuf(m_buffer.get());
+  }
+
+  basic_pipe_iostream& operator=(basic_pipe_iostream&& other) noexcept
+  {
+    parent_type::operator=(std::move(other));
+    std::swap(m_buffer, other.m_buffer);
+    parent_type::rdbuf(m_buffer.get());
+    return *this;
+  }
+
+  void open(const std::string& name,
+            std::ios_base::openmode mode = std::ios_base::in | std::ios_base::out,
+            std::size_t buffer_size = 1024)
+  {
+    m_buffer->open(name, mode, buffer_size);
+    parent_type::clear(m_buffer->is_open() ? std::ios_base::goodbit : std::ios_base::failbit);
+  }
+
+  void open_exclusive(const std::string& name,
+                      std::ios_base::openmode mode = std::ios_base::in | std::ios_base::out,
+                      std::size_t buffer_size = 1024)
+  {
+    m_buffer->open_exclusive(name, mode, buffer_size);
+    parent_type::clear(m_buffer->is_open() ? std::ios_base::goodbit : std::ios_base::failbit);
+  }
+
+  bool is_open() const noexcept
+  {
+    return m_buffer->is_open();
+  }
+
+  void close()
+  {
+    m_buffer->close();
+  }
+
+  basic_pipe_streambuf<char_type, traits_type>* rdbuf() const noexcept
+  {
+    return m_buffer.get();
+  }
+
+private:
+  std::unique_ptr<basic_pipe_streambuf<char_type, traits_type>> m_buffer{
+    std::make_unique<basic_pipe_streambuf<char_type, traits_type>>()
+  };
+};
+
 using pipe_streambuf = basic_pipe_streambuf<char>;
 using pipe_istream = basic_pipe_istream<char>;
 using pipe_ostream = basic_pipe_ostream<char>;
+using pipe_iostream = basic_pipe_iostream<char>;
 
 NES_INLINE_NAMESPACE_END
 
@@ -561,8 +783,11 @@ public:
     using pos_type = typename Traits::pos_type;
     using off_type = typename Traits::off_type;
 
+private:
+    std::size_t m_buf_size{1024};  // 默认1024，可配置
+
 public:
-    static constexpr std::size_t buf_size{1024};
+    static constexpr std::size_t buf_size{1024};  // 保持向后兼容
 
 public:
     basic_pipe_streambuf() = default;
@@ -787,11 +1012,13 @@ public:
 public:
     basic_pipe_istream() = default;
 
-    explicit basic_pipe_istream(const std::string& name, std::ios_base::openmode mode = std::ios_base::in)
+    explicit basic_pipe_istream(const std::string& name,
+                                std::ios_base::openmode mode = std::ios_base::in,
+                                std::size_t buffer_size = 1024)
     : parent_type{nullptr}
     {
         parent_type::rdbuf(m_buffer.get());
-        open(name, mode);
+        open(name, mode, buffer_size);
     }
 
     virtual ~basic_pipe_istream() = default;
@@ -816,9 +1043,11 @@ public:
         return *this;
     }
 
-    void open(const std::string& name, std::ios_base::openmode mode = std::ios_base::in)
+    void open(const std::string& name,
+              std::ios_base::openmode mode = std::ios_base::in,
+              std::size_t buffer_size = 1024)
     {
-        m_buffer->open(name, mode);
+        m_buffer->open(name, mode, buffer_size);
         parent_type::clear(m_buffer->is_open() ? std::ios_base::goodbit : std::ios_base::failbit);
     }
 
@@ -868,11 +1097,13 @@ public:
 public:
     basic_pipe_ostream() = default;
 
-    explicit basic_pipe_ostream(const std::string& name, std::ios_base::openmode mode = std::ios_base::out)
+    explicit basic_pipe_ostream(const std::string& name,
+                                std::ios_base::openmode mode = std::ios_base::out,
+                                std::size_t buffer_size = 1024)
     : parent_type{nullptr}
     {
         parent_type::rdbuf(m_buffer.get());
-        open(name, mode);
+        open(name, mode, buffer_size);
     }
 
     virtual ~basic_pipe_ostream() = default;
@@ -897,9 +1128,11 @@ public:
         return *this;
     }
 
-    void open(const std::string& name, std::ios_base::openmode mode = std::ios_base::out)
+    void open(const std::string& name,
+              std::ios_base::openmode mode = std::ios_base::out,
+              std::size_t buffer_size = 1024)
     {
-        m_buffer->open(name, mode);
+        m_buffer->open(name, mode, buffer_size);
         parent_type::clear(m_buffer->is_open() ? std::ios_base::goodbit : std::ios_base::failbit);
     }
 
