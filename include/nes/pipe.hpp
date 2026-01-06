@@ -410,7 +410,8 @@ protected:
         const std::ptrdiff_t available = parent_type::egptr() - parent_type::gptr();
         if(available > 0)
         {
-            std::copy_n(parent_type::gptr(), (std::min)(available, count), s);
+            const std::streamsize to_copy = (std::min)(static_cast<std::streamsize>(available), count);
+            std::copy_n(parent_type::gptr(), to_copy, s);
             // if we still have buffered input update gptr
             if(available > count)
             {
@@ -961,7 +962,8 @@ protected:
         const std::ptrdiff_t available = parent_type::egptr() - parent_type::gptr();
         if(available > 0)
         {
-            std::copy_n(parent_type::gptr(), (std::min)(available, count), s);
+            const std::streamsize to_copy = (std::min)(static_cast<std::streamsize>(available), count);
+            std::copy_n(parent_type::gptr(), to_copy, s);
             // if we still have buffered input update gptr
             if(available > count)
             {
